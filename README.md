@@ -9,7 +9,7 @@
 > This software is provided as-is with no warranty. See [LICENSE](LICENSE).
 
 The only Home Assistant integration for the **Tandem t:slim X2** insulin pump.
-Get CGM readings, insulin on board, Control-IQ status, and 73 sensors —
+Get CGM readings, insulin on board, Control-IQ status, and 74 sensors —
 using your existing Tandem Source account. No extra hardware required.
 
 [![release](https://img.shields.io/github/v/release/jnctech/ha-tandem-pump)](https://github.com/jnctech/ha-tandem-pump/releases)
@@ -33,12 +33,12 @@ using your existing Tandem Source account. No extra hardware required.
 - Track time-in-range, GMI, and long-term insulin trends over weeks with the Statistics Graph card
 - Know your active basal profile, Control-IQ mode, and IOB — everything your pump reports, visible in your smart home
 
-## 73 sensors across 7 categories
+## 74 sensors across 7 categories
 
 | Category | Sensors | Highlights |
 |---|---|---|
 | Glucose Monitoring | 13 | CGM mg/dL + mmol/L, rate of change, TIR, GMI, SD, CV, predicted glucose (PLGS), CGM signal strength |
-| Insulin Delivery | 16 | IOB (units + remaining duration), basal rate, last bolus, TDI, daily totals, carbs, bolus calculator details, estimated remaining insulin |
+| Insulin Delivery | 17 | IOB (units + remaining duration), basal rate, last bolus, TDI, daily totals, carbs, bolus calculator details, pump-reported reservoir, estimated remaining insulin |
 | Pump Battery | 1 | Battery level (%) |
 | Alerts & Alarms | 3 | Last alert, last alarm, active alert count |
 | Pump Status | 11 | Control-IQ mode + closed-loop-preferred, activity mode, cartridge insulin, CGM sensor type, suspend reason, site/cartridge/tubing age |
@@ -66,7 +66,7 @@ using your existing Tandem Source account. No extra hardware required.
 | GMI | Glucose Management Indicator |
 | Predicted glucose | Control-IQ PLGS predicted value (mg/dL; shows when PLGS activates) |
 
-### Insulin Delivery (16)
+### Insulin Delivery (17)
 | Sensor | Description |
 |---|---|
 | Active insulin (IOB) | Insulin on board |
@@ -84,7 +84,8 @@ using your existing Tandem Source account. No extra hardware required.
 | Last bolus carbs entered | Carbs entered into bolus calculator |
 | Last bolus correction | Correction portion (units) |
 | Last bolus food portion | Food portion (units) |
-| Estimated insulin remaining | Fill volume minus cumulative deliveries (units) |
+| Pump reported reservoir | Insulin left in the cartridge as the pump itself reports it at its latest suspend/resume (units); `reading_time` attribute says when. Unavailable if that reading predates the current cartridge or is out of range |
+| Estimated insulin remaining | Latest pump-reported reservoir minus insulin delivered (bolus, basal, prime) since that reading. Falls back to cartridge fill minus deliveries only when no reading exists for the current cartridge. Unavailable, never a guess, when events are malformed, out of range or mixed; `status`, `method` and `unclamped_estimate` attributes explain which |
 
 ### Pump Battery (1)
 | Sensor | Description |

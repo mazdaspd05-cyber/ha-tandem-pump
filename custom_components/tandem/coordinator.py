@@ -21,6 +21,20 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .helpers import is_data_stale
+from .reservoir import (
+    STATUS_ANCHORED,
+    STATUS_FALLBACK,
+    STATUS_MALFORMED,
+    STATUS_MIXED,
+    STATUS_NO_ANCHOR,
+    Anchor,
+    event_seq,
+    finish_estimate,
+    has_mixed_sequence_groups,
+    select_reading,
+    sum_deliveries,
+    valid_units,
+)
 from .util import sanitize_for_logging
 from .const import TANDEM_SENSOR_KEY_TIME_IN_RANGE as TANDEM_TIME_IN_RANGE
 from .tandem_api import (
@@ -145,6 +159,7 @@ from .const import (
     TANDEM_SENSOR_KEY_PREDICTED_GLUCOSE,
     TANDEM_SENSOR_KEY_PUMP_MODEL_INFO,
     TANDEM_SENSOR_KEY_PUMP_SERIAL_INFO,
+    TANDEM_SENSOR_KEY_PUMP_REPORTED_RESERVOIR,
     TANDEM_SENSOR_KEY_PUMP_SUSPENDED,
     TANDEM_SENSOR_KEY_PUMP_SUSPEND_REASON,
     TANDEM_SENSOR_KEY_RSSI,
@@ -281,6 +296,14 @@ class TandemCoordinator(DataUpdateCoordinator):
         self._last_cartridge_fill_volume: float = 0.0
         self._cumulative_delivered: float = 0.0
         self._last_delivery_seq: int = 0
+        # Re-anchor state: the newest pump-reported reservoir reading for the current
+        # cartridge, plus what was delivered after it. Same lifetime as the fill state.
+        self._anchor: Anchor | None = None
+        # Highest sequence number / timestamp seen in the last processed window. A window whose
+        # sequence numbers go DOWN while its timestamps go UP means the sequence restarted
+        # (different pump or upload), so the persisted state above no longer applies.
+        self._window_max_seq: int | None = None
+        self._window_max_ts: datetime | None = None
 
     async def _async_update_data(self) -> dict[str, Any]:
         _LOGGER.debug("TandemCoordinator: Starting _async_update_data")
@@ -815,7 +838,8 @@ class TandemCoordinator(DataUpdateCoordinator):
         )
 
         # Update the last-seen sequence number for statistics deduplication
-        max_seq = max((evt.get("seq", 0) for evt in pump_events), default=0)
+        # A malformed event with no usable sequence number must not abort the whole parse.
+        max_seq = max((seq for evt in pump_events if isinstance(seq := evt.get("seq"), int)), default=0)
         if max_seq > self._last_event_seq:
             self._last_event_seq = max_seq
             _LOGGER.debug("Tandem: Updated last_event_seq to %d", max_seq)
@@ -1156,11 +1180,19 @@ class TandemCoordinator(DataUpdateCoordinator):
         # State persists across polls; lost on HA restart.
         try:
             self._compute_estimated_remaining_insulin(
-                cartridge_fills, bolus_completed, bolex_completed, basal_delivery, data
+                cartridge_fills,
+                bolus_completed,
+                bolex_completed,
+                basal_delivery,
+                data,
+                suspend_resume=suspend_resume,
+                cannula_fills=cannula_fills,
+                tubing_fills=tubing_fills,
             )
         except (KeyError, TypeError, IndexError, ValueError, AttributeError) as e:
             _LOGGER.warning("Error computing estimated remaining insulin: %s", e, exc_info=True)
             data[TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING] = UNAVAILABLE
+            data[TANDEM_SENSOR_KEY_PUMP_REPORTED_RESERVOIR] = UNAVAILABLE
 
         # ── Site change ───────────────────────────────────────────────
         # The Tandem Source API does not return CANNULA_FILLED (event 61)
@@ -1970,94 +2002,203 @@ class TandemCoordinator(DataUpdateCoordinator):
         bolex_completed: list[dict[str, Any]],
         basal_delivery: list[dict[str, Any]],
         data: dict[str, Any],
+        suspend_resume: list[dict[str, Any]] | None = None,
+        cannula_fills: list[dict[str, Any]] | None = None,
+        tubing_fills: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Estimate remaining insulin from fill volume minus cumulative deliveries.
+        """Estimate remaining insulin and expose the pump-reported reservoir.
 
-        Uses incremental accumulation with seq-based dedup to avoid both
-        double-counting (overlapping API windows) and drift (events aging
-        out of the 14-day window). A new cartridge fill resets the accumulator.
+        Anchored (preferred): the newest valid pump-reported reservoir reading (Pumping
+        Suspended / Resumed, events 11/12) for the *current* cartridge, minus the bolus,
+        basal and prime insulin delivered after it. Every suspend/resume re-anchors, so
+        errors cannot accumulate over the life of a cartridge.
 
-        All computation uses local variables; self._ state is only committed
-        atomically at the end to prevent partial state corruption on exceptions.
+        Fallback: only when no reading exists for the current cartridge, the cartridge fill
+        volume minus everything delivered (and primed) since the fill.
 
-        State is lost on HA restart — sensor shows UNAVAILABLE until a
-        cartridge fill event appears in the window.
+        Both paths accumulate incrementally with seq-based dedup so the result survives
+        events aging out of the API window. All computation uses local variables;
+        self._ state is only committed atomically at the end. State is lost on HA restart
+        and rebuilt from the events still in the window.
+
+        Fail-safe (null-not-guess): the estimate is unavailable, never a wrong number, when
+        events in range are malformed, readings or results fall outside 0-300 U, the events
+        come from more than one sequence group, or the sequence restarted. A reading older
+        than the latest cartridge change is never used. A result slightly below zero is
+        shown as 0.0 with ``clamped: true`` in the attributes; a larger shortfall is
+        unavailable (see ``reservoir.finish_estimate``).
         """
+        est_key = TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING
+        res_key = TANDEM_SENSOR_KEY_PUMP_REPORTED_RESERVOIR
+        bolus = bolus_completed + bolex_completed
+        primes = (cannula_fills or []) + (tubing_fills or [])
+        readings = suspend_resume or []
+        tz = ZoneInfo(self.timezone)
+
+        def unavailable(status: str, **extra: Any) -> None:
+            data[est_key] = UNAVAILABLE
+            data[f"{est_key}_attributes"] = {"status": status, **extra}
+
         # Snapshot coordinator state into locals for atomic update
         local_fill_seq = self._last_cartridge_fill_seq
         local_fill_volume = self._last_cartridge_fill_volume
         local_cumulative = self._cumulative_delivered
         local_del_seq = self._last_delivery_seq
+        local_anchor = self._anchor
         fill_reset = False
 
-        # Check for a new cartridge fill — resets the accumulator
+        consumed = [*cartridge_fills, *bolus, *basal_delivery, *primes, *readings]
+        win_seqs = [seq for evt in consumed if (seq := event_seq(evt)) is not None]
+        win_stamps = [ts for evt in consumed if isinstance(ts := evt.get("timestamp"), datetime)]
+        win_seq = max(win_seqs, default=None)
+        win_ts = max(win_stamps, default=None)
+
+        # Sequence restart (pump replaced, different upload): sequence numbers went down while
+        # time went up. Persisted pointers are meaningless now, so rebuild from this window.
+        if (
+            win_seq is not None
+            and win_ts is not None
+            and self._window_max_seq is not None
+            and self._window_max_ts is not None
+            and win_seq < self._window_max_seq
+            and win_ts > self._window_max_ts
+        ):
+            _LOGGER.warning(
+                "Tandem: event sequence restarted (max seq %d -> %d); discarding insulin-remaining state",
+                self._window_max_seq,
+                win_seq,
+            )
+            local_fill_seq, local_fill_volume, local_cumulative, local_del_seq = 0, 0.0, 0.0, 0
+            local_anchor = None
+
+        # A newer cartridge fill resets the accumulators. A fill whose volume is unusable still
+        # resets them: the old cartridge's numbers must never be shown for the new one.
         if cartridge_fills:
             latest_fill = cartridge_fills[-1]
-            fill_seq = latest_fill.get("seq", 0)
-            fill_volume = latest_fill.get("insulin_volume", 0)
-            if fill_seq > local_fill_seq and fill_volume and fill_volume > 0:
+            fill_seq = event_seq(latest_fill)
+            newest_seq = max((seq for evt in cartridge_fills if (seq := event_seq(evt)) is not None), default=None)
+            if fill_seq is None or fill_seq != newest_seq:
+                # No usable sequence number on the newest fill, or fills whose time order and
+                # sequence order disagree: "newer than the cartridge change" cannot be decided.
+                unavailable(STATUS_MALFORMED, detail="fill_sequence_unusable")
+                data[res_key] = UNAVAILABLE
+                return
+            if fill_seq > local_fill_seq:
+                volume = valid_units(latest_fill.get("insulin_volume"))
                 local_fill_seq = fill_seq
-                local_fill_volume = float(fill_volume)
+                local_fill_volume = volume if volume else 0.0
                 local_cumulative = 0.0
                 local_del_seq = fill_seq
                 fill_reset = True
 
-        # No fill volume known — cannot compute
-        if local_fill_volume <= 0:
-            _LOGGER.debug("No cartridge fill volume known — insulin remaining unavailable")
-            data[TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING] = UNAVAILABLE
+        # A reading from before the latest cartridge change describes the old cartridge.
+        if local_anchor is not None and local_anchor.reading.seq <= local_fill_seq:
+            local_anchor = None
+
+        # Events from the current cartridge span must share one sequence group, or ordering by
+        # sequence number is unreliable (data mixed from different uploads).
+        cutoff = cartridge_fills[-1].get("timestamp") if cartridge_fills else None
+        span = [
+            evt
+            for evt in consumed
+            if not isinstance(cutoff, datetime)
+            or (isinstance(evt.get("timestamp"), datetime) and evt["timestamp"] >= cutoff)
+        ]
+        anchor_groups = [local_anchor.reading.sequence_group] if local_anchor is not None else []
+        if has_mixed_sequence_groups(span, anchor_groups):
+            _LOGGER.warning("Tandem: pump events span several sequence groups; insulin remaining unavailable")
+            unavailable(STATUS_MIXED)
+            data[res_key] = UNAVAILABLE
+            data[f"{res_key}_attributes"] = {"status": STATUS_MIXED}
             return
 
-        # Accumulate only NEW deliveries (seq > local_del_seq)
-        new_bolus = 0.0
-        new_basal = 0.0
-        max_new_seq = local_del_seq
+        # Newest valid reading for the current cartridge, newer than any anchor already held.
+        min_seq = max(local_fill_seq, local_anchor.reading.seq if local_anchor is not None else 0)
+        selection = select_reading(readings, min_seq)
+        anchor_error: str | None = None
+        if selection.reading is not None:
+            deliveries = sum_deliveries(bolus, basal_delivery, primes, selection.reading.seq)
+            anchor_error = deliveries.error
+            local_anchor = Anchor(selection.reading, last_seq=selection.reading.seq)
+            if deliveries.error is None:
+                local_anchor = local_anchor.with_deliveries(deliveries, add=False)
+        elif local_anchor is not None:
+            deliveries = sum_deliveries(bolus, basal_delivery, primes, local_anchor.last_seq)
+            anchor_error = deliveries.error
+            if deliveries.error is None:
+                local_anchor = local_anchor.with_deliveries(deliveries, add=True)
 
-        for b in bolus_completed + bolex_completed:
-            seq = b.get("seq")
-            if seq is None:
-                _LOGGER.warning("Bolus event missing seq field, skipping")
-                continue
-            if seq > local_del_seq:
-                delivered = b.get("insulin_delivered")
-                if delivered is None:
-                    _LOGGER.warning("Bolus seq=%d missing insulin_delivered", seq)
-                    delivered = 0
-                new_bolus += delivered
-                max_new_seq = max(max_new_seq, seq)
+        # ── Pump-reported reservoir sensor ───────────────────────────
+        if local_anchor is not None:
+            data[res_key] = local_anchor.reading.units
+            data[f"{res_key}_attributes"] = {
+                "reading_time": local_anchor.reading.timestamp.replace(tzinfo=tz).isoformat(),
+                "source_event": local_anchor.reading.event_name,
+                "skipped_invalid_readings": selection.skipped_invalid,
+            }
+        else:
+            data[res_key] = UNAVAILABLE
+            data[f"{res_key}_attributes"] = {
+                "status": "no_reading_for_current_cartridge",
+                "skipped_invalid_readings": selection.skipped_invalid,
+            }
 
-        # Basal: only count new delivery events (seq > local_del_seq)
-        new_basal_events = [b for b in basal_delivery if (bseq := b.get("seq")) is not None and bseq > local_del_seq]
-        if new_basal_events:
-            sorted_basal = sorted(new_basal_events, key=lambda e: e.get("seq", 0))
-            for i in range(len(sorted_basal) - 1):
-                rate = sorted_basal[i].get("commanded_rate", 0) or 0
-                ts_a = sorted_basal[i].get("timestamp")
-                ts_b = sorted_basal[i + 1].get("timestamp")
-                if ts_a and ts_b:
-                    dt_hours = (ts_b - ts_a).total_seconds() / 3600.0
-                    dt_hours = max(0.0, min(dt_hours, 1.0))
-                    new_basal += rate * dt_hours
-                else:
-                    _LOGGER.debug(
-                        "Basal event seq=%s missing timestamp, skipping interval",
-                        sorted_basal[i].get("seq"),
-                    )
-            # Last segment: assume 5 min
-            last_rate = sorted_basal[-1].get("commanded_rate", 0) or 0
-            new_basal += last_rate * (5.0 / 60.0)
-            max_new_seq = max(max_new_seq, sorted_basal[-1].get("seq", 0))
-
-        # Compute result
-        local_cumulative += new_bolus + new_basal
-        estimated = max(0.0, local_fill_volume - local_cumulative)
+        # ── Estimated remaining insulin ──────────────────────────────
+        if local_anchor is not None:
+            anchor_info = {
+                "method": STATUS_ANCHORED,
+                "anchor_units": local_anchor.reading.units,
+                "anchor_time": local_anchor.reading.timestamp.replace(tzinfo=tz).isoformat(),
+                "delivered_since_anchor": round(local_anchor.insulin, 2),
+                "prime_since_anchor": round(local_anchor.prime, 2),
+            }
+            if anchor_error is not None:
+                unavailable(STATUS_MALFORMED, detail=anchor_error, **anchor_info)
+            else:
+                est = finish_estimate(
+                    local_anchor.reading.units, local_anchor.insulin + local_anchor.prime, STATUS_ANCHORED
+                )
+                data[est_key] = est.units
+                data[f"{est_key}_attributes"] = {
+                    "status": est.status,
+                    "clamped": est.clamped,
+                    "unclamped_estimate": est.unclamped,
+                    **anchor_info,
+                }
+        elif local_fill_volume <= 0:
+            _LOGGER.debug("No cartridge fill volume known — insulin remaining unavailable")
+            unavailable(STATUS_NO_ANCHOR)
+        else:
+            fallback = sum_deliveries(bolus, basal_delivery, primes, local_del_seq)
+            if fallback.error is not None:
+                unavailable(STATUS_MALFORMED, detail=fallback.error, method=STATUS_FALLBACK)
+            else:
+                local_cumulative += fallback.total
+                local_del_seq = fallback.max_seq
+                est = finish_estimate(local_fill_volume, local_cumulative, STATUS_FALLBACK)
+                data[est_key] = est.units
+                data[f"{est_key}_attributes"] = {
+                    "status": est.status,
+                    "clamped": est.clamped,
+                    "unclamped_estimate": est.unclamped,
+                    "method": STATUS_FALLBACK,
+                    "fill_units": round(local_fill_volume, 1),
+                    "delivered_since_fill": round(local_cumulative, 2),
+                }
 
         # Atomic commit — only reached if no exception above
         self._last_cartridge_fill_seq = local_fill_seq
         self._last_cartridge_fill_volume = local_fill_volume
         self._cumulative_delivered = local_cumulative
-        self._last_delivery_seq = max_new_seq
-        data[TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING] = round(estimated, 1)
+        self._last_delivery_seq = local_del_seq
+        self._anchor = local_anchor
+        if (
+            win_seq is not None
+            and win_ts is not None
+            and (self._window_max_ts is None or win_ts >= self._window_max_ts)
+        ):
+            self._window_max_seq = win_seq
+            self._window_max_ts = win_ts
 
         if fill_reset:
             _LOGGER.debug(
@@ -2067,14 +2208,13 @@ class TandemCoordinator(DataUpdateCoordinator):
             )
 
         _LOGGER.debug(
-            "Estimated insulin remaining: %.1f U "
-            "(fill=%.1f, cumulative=%.2f, new_bolus=%.2f, new_basal=%.2f, last_seq=%d)",
-            estimated,
-            self._last_cartridge_fill_volume,
-            self._cumulative_delivered,
-            new_bolus,
-            new_basal,
-            self._last_delivery_seq,
+            "Estimated insulin remaining: %s (%s) fill=%.1f anchor=%s cumulative=%.2f del_seq=%d",
+            data.get(est_key),
+            data[f"{est_key}_attributes"].get("status"),
+            local_fill_volume,
+            local_anchor.reading.units if local_anchor is not None else None,
+            local_cumulative,
+            local_del_seq,
         )
 
     # ── Long-term statistics import ──────────────────────────────────

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - develop
 
+### Added
+- **Pump reported reservoir sensor** (`tandem_pump_reported_reservoir`, units) — the insulin
+  left in the cartridge as the pump itself reports it, taken from the newest Pumping Suspended /
+  Resumed event (11/12, `insulinAmount`, whole units). The `reading_time` attribute carries the
+  reading's timestamp and `source_event` says which event it came from. It is unavailable when
+  the newest reading predates the latest cartridge change, is outside 0-300 U, or the events come
+  from more than one sequence group. Sensor count is now 74.
+
+### Changed
+- **Estimated insulin remaining is re-anchored on the pump's own reading.** The estimate is now
+  the latest pump-reported reservoir reading for the current cartridge minus the bolus, basal and
+  tubing/cannula prime insulin delivered after it, so every suspend/resume (cartridge changes,
+  site changes) corrects the accumulated error instead of the estimate counting down from the
+  nominal fill volume for the whole cartridge (it typically ran tens of units low). Fill volume
+  minus deliveries (now also minus prime) is used only when no reading exists for the current
+  cartridge. New attributes: `status`, `method`, `anchor_units`, `anchor_time`,
+  `delivered_since_anchor`, `prime_since_anchor`, `clamped`, `unclamped_estimate`.
+- **The estimate no longer hides accounting errors.** A result slightly below zero (up to 1 U)
+  reads 0.0 with `clamped: true`; a larger shortfall, a result above 300 U, malformed delivery /
+  prime events, events from more than one sequence group, or a restarted sequence now make the
+  sensor unavailable instead of showing a believable number. A new cartridge with an unusable
+  fill volume no longer keeps showing the previous cartridge's figure.
+
+### Fixed
+- **Binary pump-event decoder read the reservoir at the wrong place.** Pumping Suspended /
+  Resumed carry the reservoir as a big-endian uint16 at payload offset 6; the decoder read a
+  float at offset 4 (the RPA-timeout / suspend-reason bytes), giving garbage. The BFF JSON path
+  was already correct. `decode_pump_events` is currently only exercised by tests; the live path
+  is the BFF `map_pump_log_event`, which now also carries `sequence_group` on each event.
+- A pump event with no usable sequence number no longer aborts parsing of the whole poll.
+
 ## [2.2.1] - 2026-09-09
 
 ### Fixed
