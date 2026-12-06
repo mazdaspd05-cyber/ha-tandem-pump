@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 # Physical bounds of a t:slim / Mobi cartridge. A reading outside this range is a decode
@@ -33,13 +33,28 @@ CLAMP_TOLERANCE_UNITS = 1.0
 # Highest basal rate the pump can be programmed to (U/hr). Anything above is a decode fault.
 MAX_BASAL_RATE_UNITS_PER_HOUR = 30.0
 
+# The first Pumping Resumed after a cartridge load reports the pump's own provisional
+# post-load figure. The pump fills that figure in automatically (nobody keys it in), and it
+# equals the volume of the Cartridge Filled event; the pump corrects it at the next
+# suspend/resume. A first reading inside this window whose value matches the fill volume is
+# therefore provisional: it is not used as an anchor.
+PROVISIONAL_WINDOW = timedelta(minutes=15)
+
+# Readings are whole units and the fill volume can carry a fraction, so "equals the fill
+# volume" means within half a unit.
+PROVISIONAL_MATCH_TOLERANCE_UNITS = 0.5
+
 # Estimate status codes (the ``status`` attribute).
 STATUS_ANCHORED = "pump_reading"
 STATUS_FALLBACK = "cartridge_fill"
+STATUS_AWAITING_READING = "awaiting_pump_reading"  # only the provisional post-load figure exists
 STATUS_NO_ANCHOR = "no_reading_or_fill"
 STATUS_MIXED = "mixed_uploads"
 STATUS_MALFORMED = "malformed_events"
 STATUS_OUT_OF_RANGE = "out_of_range"
+
+# Reservoir sensor ``status`` while its value is the provisional post-load figure.
+STATUS_PROVISIONAL_AFTER_LOAD = "provisional_after_load"
 
 
 def valid_units(value: Any, *, maximum: float = RESERVOIR_MAX_UNITS) -> float | None:
@@ -82,34 +97,88 @@ class ReadingSelection:
     skipped_invalid: int  # newer events that carried an unusable value and were ignored
 
 
-def select_reading(events: Iterable[dict[str, Any]], min_seq: int) -> ReadingSelection:
-    """Pick the newest valid reading with ``seq > min_seq``.
+def _parse_reading(evt: dict[str, Any]) -> ReservoirReading | None:
+    """Return the event as a reading, or ``None`` if its sequence number, time or value is unusable."""
+    seq = event_seq(evt)
+    units = valid_units(evt.get("insulin_amount"))
+    timestamp = evt.get("timestamp")
+    if seq is None or units is None or not isinstance(timestamp, datetime):
+        return None
+    return ReservoirReading(
+        units=units,
+        seq=seq,
+        timestamp=timestamp,
+        event_name=str(evt.get("event_name", "")),
+        sequence_group=evt.get("sequence_group"),
+    )
+
+
+def select_reading(events: Iterable[dict[str, Any]], min_seq: int, exclude_seq: int | None = None) -> ReadingSelection:
+    """Pick the newest valid reading with ``seq > min_seq`` (never the one at ``exclude_seq``).
 
     An event is skipped (and counted) when its sequence number, timestamp or
     ``insulin_amount`` is missing, non-numeric, below 0 or above ``RESERVOIR_MAX_UNITS``.
     A skipped event never produces a number; an older valid reading may be used instead,
-    and its own timestamp tells the user how old it is.
+    and its own timestamp tells the user how old it is. ``exclude_seq`` keeps the
+    provisional post-load reading out of the running.
     """
     best: ReservoirReading | None = None
     skipped = 0
     for evt in events:
         seq = event_seq(evt)
-        if seq is not None and seq <= min_seq:
+        if seq is not None and (seq <= min_seq or seq == exclude_seq):
             continue
-        units = valid_units(evt.get("insulin_amount"))
-        timestamp = evt.get("timestamp")
-        if seq is None or units is None or not isinstance(timestamp, datetime):
+        reading = _parse_reading(evt)
+        if reading is None:
             skipped += 1
             continue
-        if best is None or seq > best.seq:
-            best = ReservoirReading(
-                units=units,
-                seq=seq,
-                timestamp=timestamp,
-                event_name=str(evt.get("event_name", "")),
-                sequence_group=evt.get("sequence_group"),
-            )
+        if best is None or reading.seq > best.seq:
+            best = reading
     return ReadingSelection(best, skipped)
+
+
+def first_reading_after_fill(events: Iterable[dict[str, Any]], fill_seq: int) -> ReservoirReading | None:
+    """Return the first valid reading (lowest sequence number) after the fill at ``fill_seq``."""
+    first: ReservoirReading | None = None
+    for evt in events:
+        reading = _parse_reading(evt)
+        if reading is None or reading.seq <= fill_seq:
+            continue
+        if first is None or reading.seq < first.seq:
+            first = reading
+    return first
+
+
+def is_provisional(first: ReservoirReading | None, fill_time: Any, fill_volume: float) -> bool:
+    """True if ``first`` (the first reading after a fill) is the pump's provisional post-load figure.
+
+    It is provisional when
+
+    * it happened ``0 .. PROVISIONAL_WINDOW`` after the fill, and
+    * its value equals ``fill_volume`` (within ``PROVISIONAL_MATCH_TOLERANCE_UNITS``), or the
+      fill volume is unknown (``<= 0``), in which case "equals the fill" cannot be ruled out
+      and the reading is treated as provisional rather than trusted.
+
+    Any later reading is real, including one that happens to equal the fill amount. Without a
+    usable fill time nothing is classified (and nothing is provisional).
+    """
+    if first is None or not isinstance(fill_time, datetime):
+        return False
+    age = first.timestamp - fill_time
+    if age < timedelta(0) or age > PROVISIONAL_WINDOW:
+        return False
+    return fill_volume <= 0 or abs(first.units - fill_volume) <= PROVISIONAL_MATCH_TOLERANCE_UNITS
+
+
+def find_provisional_reading(
+    events: Iterable[dict[str, Any]],
+    fill_seq: int,
+    fill_time: Any,
+    fill_volume: float,
+) -> ReservoirReading | None:
+    """Return the provisional post-load reading of the cartridge filled at ``fill_seq``, if any."""
+    first = first_reading_after_fill(events, fill_seq)
+    return first if is_provisional(first, fill_time, fill_volume) else None
 
 
 @dataclass(frozen=True)
