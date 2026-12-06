@@ -416,9 +416,9 @@ class TestAnchoredEstimate:
 
     async def test_new_cartridge_drops_the_old_anchor(self, hass: HomeAssistant):
         c = await _run(hass, [_fill(10, 275.0), _resume(20, 100, 300)])
-        data = _poll(c, [_fill(40, 210.0, 30), _bolus(41, 2.0, 10)])
+        data = _poll(c, [_fill(40, 195.0, 30), _bolus(41, 2.0, 10)])
         assert data[RES] is UNAVAILABLE
-        assert data[EST] == 208.0  # fallback: fill - delivered
+        assert data[EST] == 193.0  # fallback: fill - delivered
         assert data[f"{EST}_attributes"]["status"] == "cartridge_fill"
 
     async def test_slightly_negative_result_is_clamped_and_flagged(self, hass: HomeAssistant):
@@ -452,9 +452,9 @@ class TestFallbackEstimate:
         assert c.data[EST] == 184.7
 
     async def test_reading_from_before_the_cartridge_change_falls_back(self, hass: HomeAssistant):
-        c = await _run(hass, [_resume(5, 40, 700), _fill(10, 210.0, 600), _bolus(20, 5.0, 100)])
+        c = await _run(hass, [_resume(5, 40, 700), _fill(10, 195.0, 600), _bolus(20, 5.0, 100)])
         assert c.data[RES] is UNAVAILABLE
-        assert c.data[EST] == 205.0
+        assert c.data[EST] == 190.0
 
     async def test_only_invalid_readings_fall_back_to_the_fill(self, hass: HomeAssistant):
         c = await _run(hass, [_fill(10, 200.0), _resume(20, 65535), _bolus(25, 5.0)])
@@ -558,8 +558,8 @@ class TestFailSafe:
         c = await _run(hass, [_fill(1000, 275.0, 3000), _resume(1010, 100, 2900), _bolus(1020, 5.0, 2800)])
         assert c.data[EST] == 95.0
         # Later poll: sequence numbers start over (new pump), time keeps moving forward.
-        data = _poll(c, [_fill(3, 210.0, 60), _bolus(5, 4.0, 30)])
-        assert data[EST] == 206.0
+        data = _poll(c, [_fill(3, 195.0, 60), _bolus(5, 4.0, 30)])
+        assert data[EST] == 191.0
         assert data[RES] is UNAVAILABLE
 
     async def test_older_window_with_lower_sequence_numbers_keeps_state(self, hass: HomeAssistant):

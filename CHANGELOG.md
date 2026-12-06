@@ -30,6 +30,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sensor unavailable instead of showing a believable number. A new cartridge with an unusable
   fill volume no longer keeps showing the previous cartridge's figure.
 
+- **The first reading after a cartridge load is treated as provisional.** Right after a cartridge
+  fill the pump reports its own provisional post-load figure in the first Pumping Resumed (the
+  pump fills it in automatically); it equals the Cartridge Filled volume and is corrected at the
+  next suspend/resume. The first reading within 15 minutes of a fill (`PROVISIONAL_WINDOW`) whose
+  value equals the fill volume (within 0.5 U) is no longer used as an anchor. Until a later
+  reading arrives the estimate is the fill-based fallback (fill minus bolus, basal and prime
+  delivered) with `status: awaiting_pump_reading`, plus `provisional_reading_units` /
+  `provisional_reading_time`. The pump reported reservoir sensor still shows the value but with
+  `provisional: true` and `status: provisional_after_load`; every real reading carries
+  `provisional: false`. Any later reading is real, even one equal to the fill amount. If the fill
+  volume is unusable the first reading in the window is treated as provisional too. After a
+  restart with the fill already out of the 7-day window nothing can be classified and the
+  reading counts as real.
+
 ### Fixed
 - **Binary pump-event decoder read the reservoir at the wrong place.** Pumping Suspended /
   Resumed carry the reservoir as a big-endian uint16 at payload offset 6; the decoder read a

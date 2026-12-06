@@ -84,8 +84,8 @@ using your existing Tandem Source account. No extra hardware required.
 | Last bolus carbs entered | Carbs entered into bolus calculator |
 | Last bolus correction | Correction portion (units) |
 | Last bolus food portion | Food portion (units) |
-| Pump reported reservoir | Insulin left in the cartridge as the pump itself reports it at its latest suspend/resume (units); `reading_time` attribute says when. Unavailable if that reading predates the current cartridge or is out of range |
-| Estimated insulin remaining | Latest pump-reported reservoir minus insulin delivered (bolus, basal, prime) since that reading. Falls back to cartridge fill minus deliveries only when no reading exists for the current cartridge. Unavailable, never a guess, when events are malformed, out of range or mixed; `status`, `method` and `unclamped_estimate` attributes explain which |
+| Pump reported reservoir | Insulin left in the cartridge as the pump itself reports it at its latest suspend/resume (units); `reading_time` attribute says when. The first reading after a cartridge load is the pump's provisional post-load figure and is flagged `provisional: true` (it is corrected at the next suspend/resume). Unavailable if that reading predates the current cartridge or is out of range |
+| Estimated insulin remaining | Latest pump-reported reservoir minus insulin delivered (bolus, basal, prime) since that reading. Falls back to cartridge fill minus deliveries only when no reading exists for the current cartridge, or only the provisional post-load reading does (`status: awaiting_pump_reading`). Unavailable, never a guess, when events are malformed, out of range or mixed; `status`, `method` and `unclamped_estimate` attributes explain which |
 
 ### Pump Battery (1)
 | Sensor | Description |

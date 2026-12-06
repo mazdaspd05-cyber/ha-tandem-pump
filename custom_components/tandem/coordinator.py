@@ -23,14 +23,19 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .helpers import is_data_stale
 from .reservoir import (
     STATUS_ANCHORED,
+    STATUS_AWAITING_READING,
     STATUS_FALLBACK,
     STATUS_MALFORMED,
     STATUS_MIXED,
     STATUS_NO_ANCHOR,
+    STATUS_PROVISIONAL_AFTER_LOAD,
     Anchor,
+    ReservoirReading,
     event_seq,
+    first_reading_after_fill,
     finish_estimate,
     has_mixed_sequence_groups,
+    is_provisional,
     select_reading,
     sum_deliveries,
     valid_units,
@@ -299,6 +304,11 @@ class TandemCoordinator(DataUpdateCoordinator):
         # Re-anchor state: the newest pump-reported reservoir reading for the current
         # cartridge, plus what was delivered after it. Same lifetime as the fill state.
         self._anchor: Anchor | None = None
+        # The first valid reading after the current cartridge's fill and the fill's time, kept so the
+        # provisional post-load classification survives the fill aging out of the window. The
+        # provisional reading itself is never an anchor.
+        self._first_reading: ReservoirReading | None = None
+        self._fill_time: datetime | None = None
         # Highest sequence number / timestamp seen in the last processed window. A window whose
         # sequence numbers go DOWN while its timestamps go UP means the sequence restarted
         # (different pump or upload), so the persisted state above no longer applies.
@@ -2016,6 +2026,14 @@ class TandemCoordinator(DataUpdateCoordinator):
         Fallback: only when no reading exists for the current cartridge, the cartridge fill
         volume minus everything delivered (and primed) since the fill.
 
+        Provisional post-load reading: the first suspend/resume reading within
+        ``reservoir.PROVISIONAL_WINDOW`` after a cartridge fill whose value equals the fill
+        volume is the pump's own provisional post-load figure (the pump fills it in
+        automatically; it corrects it at the next suspend/resume). It is never an anchor.
+        Until a later reading arrives the estimate is the fallback (fill minus delivered,
+        status ``awaiting_pump_reading``) and the reservoir sensor shows the value with
+        ``provisional: true``. A later reading is real even if it equals the fill amount.
+
         Both paths accumulate incrementally with seq-based dedup so the result survives
         events aging out of the API window. All computation uses local variables;
         self._ state is only committed atomically at the end. State is lost on HA restart
@@ -2045,6 +2063,8 @@ class TandemCoordinator(DataUpdateCoordinator):
         local_cumulative = self._cumulative_delivered
         local_del_seq = self._last_delivery_seq
         local_anchor = self._anchor
+        local_first = self._first_reading
+        local_fill_time = self._fill_time
         fill_reset = False
 
         consumed = [*cartridge_fills, *bolus, *basal_delivery, *primes, *readings]
@@ -2070,6 +2090,7 @@ class TandemCoordinator(DataUpdateCoordinator):
             )
             local_fill_seq, local_fill_volume, local_cumulative, local_del_seq = 0, 0.0, 0.0, 0
             local_anchor = None
+            local_first, local_fill_time = None, None
 
         # A newer cartridge fill resets the accumulators. A fill whose volume is unusable still
         # resets them: the old cartridge's numbers must never be shown for the new one.
@@ -2090,10 +2111,23 @@ class TandemCoordinator(DataUpdateCoordinator):
                 local_cumulative = 0.0
                 local_del_seq = fill_seq
                 fill_reset = True
+                fill_ts = latest_fill.get("timestamp")
+                local_fill_time = fill_ts if isinstance(fill_ts, datetime) else None
+                local_first = None
 
         # A reading from before the latest cartridge change describes the old cartridge.
         if local_anchor is not None and local_anchor.reading.seq <= local_fill_seq:
             local_anchor = None
+        if local_first is not None and local_first.seq <= local_fill_seq:
+            local_first = None
+
+        # The first reading after the cartridge load is the pump's provisional post-load figure,
+        # not a measurement. The first reading is remembered, so the classification survives the
+        # fill (and the reading) aging out of the window between polls.
+        candidate = first_reading_after_fill(readings, local_fill_seq) if local_fill_seq > 0 else None
+        if candidate is not None and (local_first is None or candidate.seq < local_first.seq):
+            local_first = candidate
+        local_provisional = local_first if is_provisional(local_first, local_fill_time, local_fill_volume) else None
 
         # Events from the current cartridge span must share one sequence group, or ordering by
         # sequence number is unreliable (data mixed from different uploads).
@@ -2105,6 +2139,8 @@ class TandemCoordinator(DataUpdateCoordinator):
             or (isinstance(evt.get("timestamp"), datetime) and evt["timestamp"] >= cutoff)
         ]
         anchor_groups = [local_anchor.reading.sequence_group] if local_anchor is not None else []
+        if local_provisional is not None:
+            anchor_groups.append(local_provisional.sequence_group)
         if has_mixed_sequence_groups(span, anchor_groups):
             _LOGGER.warning("Tandem: pump events span several sequence groups; insulin remaining unavailable")
             unavailable(STATUS_MIXED)
@@ -2114,7 +2150,9 @@ class TandemCoordinator(DataUpdateCoordinator):
 
         # Newest valid reading for the current cartridge, newer than any anchor already held.
         min_seq = max(local_fill_seq, local_anchor.reading.seq if local_anchor is not None else 0)
-        selection = select_reading(readings, min_seq)
+        selection = select_reading(
+            readings, min_seq, exclude_seq=local_provisional.seq if local_provisional is not None else None
+        )
         anchor_error: str | None = None
         if selection.reading is not None:
             deliveries = sum_deliveries(bolus, basal_delivery, primes, selection.reading.seq)
@@ -2134,6 +2172,17 @@ class TandemCoordinator(DataUpdateCoordinator):
             data[f"{res_key}_attributes"] = {
                 "reading_time": local_anchor.reading.timestamp.replace(tzinfo=tz).isoformat(),
                 "source_event": local_anchor.reading.event_name,
+                "provisional": False,
+                "skipped_invalid_readings": selection.skipped_invalid,
+            }
+        elif local_provisional is not None:
+            # Shown, but flagged: automations must not treat this as a measurement.
+            data[res_key] = local_provisional.units
+            data[f"{res_key}_attributes"] = {
+                "reading_time": local_provisional.timestamp.replace(tzinfo=tz).isoformat(),
+                "source_event": local_provisional.event_name,
+                "provisional": True,
+                "status": STATUS_PROVISIONAL_AFTER_LOAD,
                 "skipped_invalid_readings": selection.skipped_invalid,
             }
         else:
@@ -2175,9 +2224,13 @@ class TandemCoordinator(DataUpdateCoordinator):
             else:
                 local_cumulative += fallback.total
                 local_del_seq = fallback.max_seq
-                est = finish_estimate(local_fill_volume, local_cumulative, STATUS_FALLBACK)
+                est = finish_estimate(
+                    local_fill_volume,
+                    local_cumulative,
+                    STATUS_FALLBACK if local_provisional is None else STATUS_AWAITING_READING,
+                )
                 data[est_key] = est.units
-                data[f"{est_key}_attributes"] = {
+                fallback_attrs: dict[str, Any] = {
                     "status": est.status,
                     "clamped": est.clamped,
                     "unclamped_estimate": est.unclamped,
@@ -2185,6 +2238,12 @@ class TandemCoordinator(DataUpdateCoordinator):
                     "fill_units": round(local_fill_volume, 1),
                     "delivered_since_fill": round(local_cumulative, 2),
                 }
+                if local_provisional is not None:
+                    fallback_attrs["provisional_reading_units"] = local_provisional.units
+                    fallback_attrs["provisional_reading_time"] = local_provisional.timestamp.replace(
+                        tzinfo=tz
+                    ).isoformat()
+                data[f"{est_key}_attributes"] = fallback_attrs
 
         # Atomic commit — only reached if no exception above
         self._last_cartridge_fill_seq = local_fill_seq
@@ -2192,6 +2251,8 @@ class TandemCoordinator(DataUpdateCoordinator):
         self._cumulative_delivered = local_cumulative
         self._last_delivery_seq = local_del_seq
         self._anchor = local_anchor
+        self._first_reading = local_first
+        self._fill_time = local_fill_time
         if (
             win_seq is not None
             and win_ts is not None
