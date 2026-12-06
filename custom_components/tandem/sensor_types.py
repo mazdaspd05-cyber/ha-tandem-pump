@@ -77,6 +77,7 @@ from .const import (
     TANDEM_SENSOR_KEY_MAX_BOLUS,
     TANDEM_SENSOR_KEY_PREDICTED_GLUCOSE,
     TANDEM_SENSOR_KEY_PUMP_MODEL_INFO,
+    TANDEM_SENSOR_KEY_PUMP_REPORTED_RESERVOIR,
     TANDEM_SENSOR_KEY_PUMP_SERIAL_INFO,
     TANDEM_SENSOR_KEY_PUMP_SUSPENDED,
     TANDEM_SENSOR_KEY_PUMP_SUSPEND_REASON,
@@ -834,5 +835,16 @@ TANDEM_SENSORS = (
         icon="mdi:needle",
         entity_category=None,
         suggested_display_precision=1,
+    ),
+    # ── Pump-reported reservoir (events 11 / 12) ──────────────────────
+    SensorEntityDescription(
+        key=TANDEM_SENSOR_KEY_PUMP_REPORTED_RESERVOIR,
+        name="Pump reported reservoir",
+        native_unit_of_measurement=UNITS,
+        state_class=SensorStateClass.MEASUREMENT,
+        device_class=None,
+        icon="mdi:gauge",
+        entity_category=None,
+        suggested_display_precision=0,
     ),
 )

@@ -312,17 +312,19 @@ class TestNewEventDecoders:
         return events[0]
 
     def test_decode_pumping_suspended(self):
-        payload = struct.pack(">B", 0) + b"\x00\x00\x00" + struct.pack(">f", 1.5)
+        # reservoir level = uint16 at payload offset 6 (see tests/test_pump_reservoir.py)
+        payload = struct.pack(">B", 0) + b"\x00\x00\x00" + b"\x0f\x00" + struct.pack(">H", 95)
         evt = self._decode_single(11, payload)
         assert evt["event_name"] == "PumpingSuspended"
         assert evt["suspend_reason"] == "User"
-        assert evt["insulin_amount"] == 1.5
+        assert evt["insulin_amount"] == 95
 
     def test_decode_pumping_resumed(self):
-        payload = struct.pack(">B", 2) + b"\x00\x00\x00" + struct.pack(">f", 0.0)
+        payload = struct.pack(">B", 2) + b"\x00\x00\x00" + b"\x00\x00" + struct.pack(">H", 95)
         evt = self._decode_single(12, payload)
         assert evt["event_name"] == "PumpingResumed"
         assert evt["pre_resume_state"] == 2
+        assert evt["insulin_amount"] == 95
 
     def test_decode_bg_reading(self):
         payload = struct.pack(">H", 145) + b"\x00\x00" + struct.pack(">f", 3.2) + struct.pack(">B", 0)
@@ -2168,15 +2170,31 @@ class TestEstimatedRemainingInsulin:
         expected = round(200.0 - 1.0 - (1.0 * 5 / 60), 1)
         assert remaining == expected
 
-    async def test_remaining_clamped_at_zero(self, hass: HomeAssistant):
-        """Remaining never goes below zero."""
+    async def test_remaining_slightly_below_zero_is_clamped_and_flagged(self, hass: HomeAssistant):
+        """A small overshoot reads 0.0 but says so in the attributes (not a silent clamp)."""
+        events = [
+            _make_cgm_event(1, 120),
+            _make_cartridge_event(10, volume=10.0, minutes_ago=120),
+            _make_bolus_completed(20, delivered=10.5, iob=10.5, minutes_ago=60),
+        ]
+        coordinator = await _setup_coordinator(hass, _make_pump_events_data(events))
+        assert coordinator.data[TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING] == 0.0
+        attrs = coordinator.data[f"{TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING}_attributes"]
+        assert attrs["clamped"] is True
+        assert attrs["unclamped_estimate"] == -0.5
+
+    async def test_remaining_far_below_zero_is_unavailable(self, hass: HomeAssistant):
+        """A large overshoot is an accounting error: unavailable, never a believable 0."""
         events = [
             _make_cgm_event(1, 120),
             _make_cartridge_event(10, volume=10.0, minutes_ago=120),
             _make_bolus_completed(20, delivered=15.0, iob=15.0, minutes_ago=60),
         ]
         coordinator = await _setup_coordinator(hass, _make_pump_events_data(events))
-        assert coordinator.data[TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING] == 0.0
+        assert coordinator.data[TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING] is UNAVAILABLE
+        attrs = coordinator.data[f"{TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING}_attributes"]
+        assert attrs["status"] == "out_of_range"
+        assert attrs["unclamped_estimate"] == -5.0
 
     async def test_no_cartridge_fill_unavailable(self, hass: HomeAssistant):
         """No cartridge fill event results in unavailable."""

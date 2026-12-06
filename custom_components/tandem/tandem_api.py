@@ -107,6 +107,22 @@ def _decode_cgm_gxb_layout(evt: dict[str, Any], payload: bytes) -> None:
     evt["status"] = struct.unpack_from(">H", payload, 2)[0]
 
 
+# Pumping Suspended (11) / Resumed (12): the reservoir level the pump itself reports.
+# The Source upload stores 32-bit words big-endian. The pump's own little-endian record
+# has ``insulinAmount`` (uint16) in the low half of the word at payload offset 4 (pumpx2
+# PumpingSuspendedHistoryLog / PumpingResumedHistoryLog), which lands at payload offset 6
+# here, exactly where tconnectsync's LidPumpingSuspended / LidPumpingResumed read a
+# big-endian uint16 (raw event offset 16). Whole units. Earlier code read a float at
+# payload offset 4 (raw bytes 14-17), which is the RPA-timeout / suspend-reason bytes plus
+# this value, i.e. garbage.
+_RESERVOIR_UNITS_OFFSET = 6
+
+
+def _decode_reservoir_units(payload: bytes) -> int:
+    """Return the pump-reported reservoir level (whole units) from an event 11/12 payload."""
+    return int(struct.unpack_from(">H", payload, _RESERVOIR_UNITS_OFFSET)[0])
+
+
 def decode_pump_events(raw_b64: str) -> list[dict[str, Any]]:
     """Decode base64-encoded binary pump events into a list of dicts.
 
@@ -209,7 +225,7 @@ def decode_pump_events(raw_b64: str) -> list[dict[str, Any]]:
         elif event_id == EVT_PUMPING_SUSPENDED:
             evt["event_name"] = "PumpingSuspended"
             suspend_reason = struct.unpack_from(">B", payload, 0)[0]
-            insulin_amount = struct.unpack_from(">f", payload, 4)[0]
+            insulin_amount = _decode_reservoir_units(payload)
             reason_map = {
                 0: "User",
                 1: "Alarm",
@@ -218,14 +234,14 @@ def decode_pump_events(raw_b64: str) -> list[dict[str, Any]]:
             }
             evt["suspend_reason"] = reason_map.get(suspend_reason, f"Unknown ({suspend_reason})")
             evt["suspend_reason_id"] = suspend_reason
-            evt["insulin_amount"] = round(insulin_amount, 2)
+            evt["insulin_amount"] = insulin_amount
 
         elif event_id == EVT_PUMPING_RESUMED:
             evt["event_name"] = "PumpingResumed"
             pre_resume_state = struct.unpack_from(">B", payload, 0)[0]
-            insulin_amount = struct.unpack_from(">f", payload, 4)[0]
+            insulin_amount = _decode_reservoir_units(payload)
             evt["pre_resume_state"] = pre_resume_state
-            evt["insulin_amount"] = round(insulin_amount, 2)
+            evt["insulin_amount"] = insulin_amount
 
         elif event_id == EVT_BG_READING_TAKEN:
             evt["event_name"] = "BGReading"
@@ -591,7 +607,13 @@ def map_pump_log_event(event: dict[str, Any]) -> dict[str, Any] | None:
 
     props = {_norm(k): v for k, v in (event.get("eventProperties") or {}).items()}
     g = props.get
-    evt: dict[str, Any] = {"event_id": event_id, "timestamp": ts, "seq": event.get("sequenceNumber")}
+    evt: dict[str, Any] = {
+        "event_id": event_id,
+        "timestamp": ts,
+        "seq": event.get("sequenceNumber"),
+        # Sequence numbers are only ordered inside one group; the estimator refuses to mix groups.
+        "sequence_group": event.get("sequenceGroup"),
+    }
 
     if event_id in _CGM_EVENT_IDS:
         evt["event_name"] = "CGM"

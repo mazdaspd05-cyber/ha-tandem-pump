@@ -6,7 +6,7 @@
 > This software is provided as-is with no warranty.
 
 The only Home Assistant integration for the **Tandem t:slim X2** insulin pump.
-Connect to your existing **Tandem Source** account and get **73 sensors** covering every
+Connect to your existing **Tandem Source** account and get **74 sensors** covering every
 metric your pump reports — glucose, insulin on board, Control-IQ status, battery, alerts, and more.
 
 **No extra hardware. No developer account. Just your Tandem Source login.**
@@ -19,7 +19,7 @@ metric your pump reports — glucose, insulin on board, Control-IQ status, batte
 Live CGM in mg/dL and mmol/L, rate of change, delta, time in range, GMI, SD, CV, predicted glucose (PLGS)
 
 **Insulin Delivery (14 sensors)**
-IOB, current basal rate, last bolus, TDI, daily totals, carb intake, bolus calculator details, estimated remaining insulin
+IOB, current basal rate, last bolus, TDI, daily totals, carb intake, bolus calculator details, pump-reported reservoir, estimated remaining insulin
 
 **Pump Battery (1 sensor)**
 Battery level (%)

@@ -134,6 +134,9 @@ TANDEM_SENSOR_KEY_PREDICTED_GLUCOSE = "tandem_predicted_glucose"
 # ── Estimated Remaining Insulin key (Phase 6 — computed) ──────────────
 TANDEM_SENSOR_KEY_ESTIMATED_INSULIN_REMAINING = "tandem_estimated_insulin_remaining"
 
+# ── Pump-reported reservoir key (from events 11 / 12 — the pump's own reading) ──
+TANDEM_SENSOR_KEY_PUMP_REPORTED_RESERVOIR = "tandem_pump_reported_reservoir"
+
 # ── Battery monitoring key (Phase 1 — from events 9, 34, 35) ────
 TANDEM_SENSOR_KEY_BATTERY_PERCENT = "tandem_battery_percent"
 
